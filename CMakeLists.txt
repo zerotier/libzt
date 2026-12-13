@@ -767,6 +767,11 @@ if(BUILD_HOST_SELFTEST)
     project(TEST)
     enable_testing()
     add_test(NAME selftest-c COMMAND selftest-c)
+
+    # Host-level unit test for node event state; needs no running node.
+    add_executable(zts-node-event-state-test
+        ${PROJ_DIR}/test/NodeEventStateTest.cpp)
+    add_test(NAME zts-node-event-state-test COMMAND zts-node-event-state-test)
 endif()
 
 # ------------------------------------------------------------------------------

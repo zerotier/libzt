@@ -164,9 +164,15 @@ public class ZeroTierDatagramSocket {
             packet.getData(),
             0,
             packet.getLength());
-        if ((bytesRead <= 0) | (bytesRead == -104) /* EINTR, from SO_RCVTIMEO */) {
+        if (bytesRead == -11) {
+            throw new java.net.SocketTimeoutException("libzt receive timed out");
+        }
+        if (bytesRead < 0) {
             throw new IOException("read(DatagramPacket), errno=" + bytesRead);
         }
+        // Zero is a valid zero-length datagram, not a timeout. Update the packet length for every
+        // completed receive so callers do not keep the requested buffer size as the payload size.
+        packet.setLength(bytesRead);
     }
 
     /**

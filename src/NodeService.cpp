@@ -25,8 +25,20 @@
 #include "InetAddress.hpp"
 #include "Mutex.hpp"
 #include "Node.hpp"
+#include "NodeEventState.hpp"
 #include "Utilities.hpp"
 #include "VirtualTap.hpp"
+
+// The host-testable helper mirrors these ZT_Event values; fail the build if the pinned core drifts.
+static_assert(static_cast<int>(ZT_EVENT_OFFLINE) == ZeroTier::NODE_EVENT_OFFLINE,
+              "ZT_EVENT_OFFLINE no longer matches NodeEventState.hpp");
+static_assert(static_cast<int>(ZT_EVENT_ONLINE) == ZeroTier::NODE_EVENT_ONLINE,
+              "ZT_EVENT_ONLINE no longer matches NodeEventState.hpp");
+static_assert(static_cast<int>(ZT_EVENT_DOWN) == ZeroTier::NODE_EVENT_DOWN,
+              "ZT_EVENT_DOWN no longer matches NodeEventState.hpp");
+static_assert(static_cast<int>(ZT_EVENT_FATAL_ERROR_IDENTITY_COLLISION) ==
+                  ZeroTier::NODE_EVENT_FATAL_ERROR_IDENTITY_COLLISION,
+              "ZT_EVENT_FATAL_ERROR_IDENTITY_COLLISION no longer matches NodeEventState.hpp");
 
 #if defined(__WINDOWS__)
 #include <iphlpapi.h>
@@ -916,7 +928,10 @@ void NodeService::nodeEventCallback(enum ZT_Event event, const void* metaData)
     ZTS_UNUSED_ARG(metaData);
 
     int event_code = 0;
-    _nodeIsOnline = (event == ZT_EVENT_ONLINE) ? true : false;
+    // Only state-changing events may alter the online flag. TRACE, USER_MESSAGE and REMOTE_TRACE
+    // are delivered through this callback too; the old code cleared the flag for every event, so a
+    // single message made zts_node_is_online() report 0 and zts_net_get_name() return SERVICE.
+    _nodeIsOnline = ZeroTier::nodeIsOnlineAfterEvent(static_cast<int>(event), _nodeIsOnline);
     _nodeId = _node ? _node->address() : 0x0;
 
     switch (event) {

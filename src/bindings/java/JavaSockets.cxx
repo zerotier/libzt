@@ -51,6 +51,10 @@ void zta2ss(JNIEnv* env, struct zts_sockaddr_storage* ss, jobject addr);
 void ztfdset2fdset(JNIEnv* env, int nfds, jobject src_ztfd_set, zts_fd_set* dest_fd_set);
 void fdset2ztfdset(JNIEnv* env, int nfds, zts_fd_set* src_fd_set, jobject dest_ztfd_set);
 
+static void throw_array_buffer_error(JNIEnv* env, const char* class_name, const char* message);
+static jbyte* allocate_socket_buffer(JNIEnv* env, jbyteArray buf, jint offset, jint len);
+static jbyte* copy_array_to_native(JNIEnv* env, jbyteArray buf, jint offset, jint len);
+
 /*
  * Called from Java, saves a static reference to the VM so it can be used
  * later to call a user-specified callback method from C.
@@ -200,10 +204,17 @@ JNIEXPORT jint JNICALL Java_com_zerotier_sockets_ZeroTierNative_zts_1bsd_1send(
     jbyteArray buf,
     int flags)
 {
-    void* data = env->GetPrimitiveArrayCritical(buf, NULL);
-    int retval = zts_bsd_send(fd, data, env->GetArrayLength(buf), flags);
-    env->ReleasePrimitiveArrayCritical(buf, data, 0);
-    return retval > -1 ? retval : -(zts_errno);
+    const jsize len = env->GetArrayLength(buf);
+    jbyte* data = copy_array_to_native(env, buf, 0, len);
+    if (! data) {
+        return 0; // Pending Java exception.
+    }
+    errno = 0;
+    const int retval = zts_bsd_send(fd, data, len, flags);
+    // Capture the calling thread's errno before making another JNI call.
+    const int saved_errno = retval < 0 ? (errno != 0 ? errno : EIO) : 0;
+    free(data);
+    return retval > -1 ? retval : -saved_errno;
 }
 
 JNIEXPORT jint JNICALL Java_com_zerotier_sockets_ZeroTierNative_zts_1bsd_1sendto(
@@ -214,14 +225,25 @@ JNIEXPORT jint JNICALL Java_com_zerotier_sockets_ZeroTierNative_zts_1bsd_1sendto
     jint flags,
     jobject addr)
 {
-    void* data = env->GetPrimitiveArrayCritical(buf, NULL);
+    const jsize len = env->GetArrayLength(buf);
+    jbyte* data = copy_array_to_native(env, buf, 0, len);
+    if (! data) {
+        return 0; // Pending Java exception.
+    }
     struct zts_sockaddr_storage ss;
+    memset(&ss, 0, sizeof(ss));
     zta2ss(env, &ss, addr);
-    zts_socklen_t addrlen =
+    if (env->ExceptionCheck()) {
+        free(data);
+        return 0;
+    }
+    const zts_socklen_t addrlen =
         ss.ss_family == ZTS_AF_INET ? sizeof(struct zts_sockaddr_in) : sizeof(struct zts_sockaddr_in6);
-    int retval = zts_bsd_sendto(fd, data, env->GetArrayLength(buf), flags, (struct zts_sockaddr*)&ss, addrlen);
-    env->ReleasePrimitiveArrayCritical(buf, data, 0);
-    return retval > -1 ? retval : -(zts_errno);
+    errno = 0;
+    const int retval = zts_bsd_sendto(fd, data, len, flags, (struct zts_sockaddr*)&ss, addrlen);
+    const int saved_errno = retval < 0 ? (errno != 0 ? errno : EIO) : 0;
+    free(data);
+    return retval > -1 ? retval : -saved_errno;
 }
 
 JNIEXPORT jint JNICALL Java_com_zerotier_sockets_ZeroTierNative_zts_1bsd_1recv(
@@ -231,10 +253,22 @@ JNIEXPORT jint JNICALL Java_com_zerotier_sockets_ZeroTierNative_zts_1bsd_1recv(
     jbyteArray buf,
     jint flags)
 {
-    void* data = env->GetPrimitiveArrayCritical(buf, NULL);
-    int retval = zts_bsd_recv(fd, data, env->GetArrayLength(buf), flags);
-    env->ReleasePrimitiveArrayCritical(buf, data, 0);
-    return retval > -1 ? retval : -(zts_errno);
+    const jsize len = env->GetArrayLength(buf);
+    jbyte* data = allocate_socket_buffer(env, buf, 0, len);
+    if (! data) {
+        return 0; // Pending Java exception.
+    }
+    errno = 0;
+    const int retval = zts_bsd_recv(fd, data, len, flags);
+    const int saved_errno = retval < 0 ? (errno != 0 ? errno : EIO) : 0;
+    if (retval > 0) {
+        env->SetByteArrayRegion(buf, 0, retval, data);
+    }
+    free(data);
+    if (env->ExceptionCheck()) {
+        return 0;
+    }
+    return retval > -1 ? retval : -saved_errno;
 }
 
 JNIEXPORT jint JNICALL Java_com_zerotier_sockets_ZeroTierNative_zts_1bsd_1recvfrom(
@@ -247,11 +281,26 @@ JNIEXPORT jint JNICALL Java_com_zerotier_sockets_ZeroTierNative_zts_1bsd_1recvfr
 {
     zts_socklen_t addrlen = sizeof(struct zts_sockaddr_storage);
     struct zts_sockaddr_storage ss;
-    void* data = env->GetPrimitiveArrayCritical(buf, NULL);
-    int retval = zts_bsd_recvfrom(fd, data, env->GetArrayLength(buf), flags, (struct zts_sockaddr*)&ss, &addrlen);
-    env->ReleasePrimitiveArrayCritical(buf, data, 0);
-    ss2zta(env, &ss, addr);
-    return retval > -1 ? retval : -(zts_errno);
+    memset(&ss, 0, sizeof(ss));
+    const jsize len = env->GetArrayLength(buf);
+    jbyte* data = allocate_socket_buffer(env, buf, 0, len);
+    if (! data) {
+        return 0; // Pending Java exception.
+    }
+    errno = 0;
+    const int retval = zts_bsd_recvfrom(fd, data, len, flags, (struct zts_sockaddr*)&ss, &addrlen);
+    const int saved_errno = retval < 0 ? (errno != 0 ? errno : EIO) : 0;
+    if (retval > 0) {
+        env->SetByteArrayRegion(buf, 0, retval, data);
+    }
+    if (retval >= 0) {
+        ss2zta(env, &ss, addr);
+    }
+    free(data);
+    if (env->ExceptionCheck()) {
+        return 0;
+    }
+    return retval > -1 ? retval : -saved_errno;
 }
 
 // Never hold a Java array pin across a potentially blocking libzt call.
@@ -279,6 +328,22 @@ static jbyte* allocate_socket_buffer(JNIEnv* env, jbyteArray buf, jint offset, j
     jbyte* data = static_cast<jbyte*>(malloc(len > 0 ? static_cast<size_t>(len) : 1));
     if (! data) {
         throw_array_buffer_error(env, "java/lang/OutOfMemoryError", "native socket buffer allocation failed");
+    }
+    return data;
+}
+
+static jbyte* copy_array_to_native(JNIEnv* env, jbyteArray buf, jint offset, jint len)
+{
+    jbyte* data = allocate_socket_buffer(env, buf, offset, len);
+    if (! data) {
+        return NULL;
+    }
+    if (len > 0) {
+        env->GetByteArrayRegion(buf, offset, len, data);
+        if (env->ExceptionCheck()) {
+            free(data);
+            return NULL;
+        }
     }
     return data;
 }
@@ -341,16 +406,9 @@ JNIEXPORT jint JNICALL Java_com_zerotier_sockets_ZeroTierNative_zts_1bsd_1read_1
 
 static jint write_socket_buffer(JNIEnv* env, jint fd, jbyteArray buf, jint offset, jint len)
 {
-    jbyte* data = allocate_socket_buffer(env, buf, offset, len);
+    jbyte* data = copy_array_to_native(env, buf, offset, len);
     if (! data) {
         return 0; // Pending Java exception.
-    }
-    if (len > 0) {
-        env->GetByteArrayRegion(buf, offset, len, data);
-        if (env->ExceptionCheck()) {
-            free(data);
-            return 0;
-        }
     }
     errno = 0;
     int retval = zts_bsd_write(fd, data, len);

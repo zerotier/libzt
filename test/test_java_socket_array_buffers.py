@@ -98,25 +98,44 @@ class JavaSocketArrayBufferTest(unittest.TestCase):
         self.assertNotIn("bytesRead == 0", DATAGRAM)
         self.assertIn("packet.setLength(bytesRead)", DATAGRAM)
 
+    def test_send_recv_variants_use_unpinned_native_buffers(self):
+        for variant, source_helper in (
+            ("zts_1bsd_1send", "copy_array_to_native"),
+            ("zts_1bsd_1sendto", "copy_array_to_native"),
+            ("zts_1bsd_1recv", "allocate_socket_buffer"),
+            ("zts_1bsd_1recvfrom", "allocate_socket_buffer"),
+        ):
+            with self.subTest(variant=variant):
+                body = function_body("Java_com_zerotier_sockets_ZeroTierNative_" + variant)
+                self.assertIn(source_helper, body)
+                self.assertNotIn("GetPrimitiveArrayCritical", body)
+                self.assertNotIn("ReleasePrimitiveArrayCritical", body)
+                self.assertNotIn("zts_errno", body)
+                self.assertIn("errno = 0;", body)
+                self.assertIn("errno != 0 ? errno : EIO", body)
+                self.assertIn("free(data)", body)
+
     def test_native_buffers_validate_range_and_copy_only_completed_reads(self):
         allocation = function_body("allocate_socket_buffer")
         self.assertIn("len > array_len - offset", allocation)
         self.assertIn("offset < 0 || len < 0", allocation)
         self.assertIn("malloc(len > 0 ? static_cast<size_t>(len) : 1)", allocation)
-        for name, region_call in (("read_socket_buffer", "SetByteArrayRegion"),
-                                  ("write_socket_buffer", "GetByteArrayRegion")):
-            with self.subTest(name=name):
-                body = function_body(name)
-                self.assertIn("allocate_socket_buffer", body)
-                self.assertIn(region_call, body)
-                self.assertIn("free(data)", body)
-                self.assertNotIn("GetPrimitiveArrayCritical", body)
-                self.assertLess(body.index("allocate_socket_buffer"), body.index("zts_bsd_"))
+        copy_in = function_body("copy_array_to_native")
+        self.assertIn("allocate_socket_buffer", copy_in)
+        self.assertIn("GetByteArrayRegion", copy_in)
+        self.assertIn("free(data)", copy_in)
+        self.assertLess(copy_in.index("allocate_socket_buffer"), copy_in.index("GetByteArrayRegion"))
         read = function_body("read_socket_buffer")
-        self.assertRegex(read, r"if \(retval > 0\)\s*\{\s*env->SetByteArrayRegion\(buf, offset, retval, data\)")
+        self.assertIn("allocate_socket_buffer", read)
+        self.assertIn("SetByteArrayRegion", read)
+        self.assertIn("free(data)", read)
+        self.assertNotIn("GetPrimitiveArrayCritical", read)
+        self.assertLess(read.index("allocate_socket_buffer"), read.index("zts_bsd_read"))
         write = function_body("write_socket_buffer")
-        self.assertLess(write.index("GetByteArrayRegion"), write.index("zts_bsd_write"))
-        self.assertIn("if (env->ExceptionCheck())", write)
+        self.assertIn("copy_array_to_native", write)
+        self.assertNotIn("GetPrimitiveArrayCritical", write)
+        self.assertLess(write.index("copy_array_to_native"), write.index("zts_bsd_write"))
+        self.assertRegex(read, r"if \(retval > 0\)\s*\{\s*env->SetByteArrayRegion\(buf, offset, retval, data\)")
 
 
 if __name__ == "__main__":
